@@ -19,6 +19,9 @@ granularity (file-level matching is reserved for renamed/deleted product code).
   rebuild and share the test case map, and maintain an incremental append table
   of newly merged test cases — all via OIDC temporary credentials, no permanent
   secrets required
+- **Log-only change filtering**: Pure logging edits (standalone `logger.*`/`print`
+  insertions or absolute `logging`/`loguru` imports, per change group) are
+  excluded from affected-line anchors, so log-only PRs do not trigger selection
 - **Security hardening**: Path traversal validation and subprocess execution
   timeout
 

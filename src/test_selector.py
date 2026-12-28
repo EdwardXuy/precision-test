@@ -42,9 +42,144 @@ def _normalize_map_functions(test_case_map: dict) -> dict:
 class TestSelector:
     """测试选择器 - 根据代码变更选择要运行的测试用例（行级/函数级粒度）"""
 
+    #: 公共函数阈值：被 ≥ 80% 用例覆盖的函数 / 变更行视为「公共启动路径」。
+    #: 改动这类代码时推荐必然接近全量，属预期行为而非选测异常，日志中显式标注以便解读。
+    PUBLIC_FUNCTION_RATIO = 0.8
+
+    @staticmethod
+    def _is_public(count: int, total: int) -> bool:
+        """整数精确比较 count/total >= 80%，避免浮点阈值与展示四舍五入口径不一致。"""
+        return count * 5 >= total * 4
+
+    @staticmethod
+    def _format_ratio(count: int, total: int) -> str:
+        """展示按 1 位小数向下截断，与 _is_public 的整数比较严格同口径。
+
+        不能用四舍五入：343/429 四舍五入后显示 80.0%，但整数比较并不达标，
+        会出现「显示 80% 却说没到阈值」的矛盾。向下截断后显示值永远不会虚高，
+        凡是显示 >=80.0% 的条目，_is_public 必然为真。
+        """
+        return f"{(count * 1000) // total / 10:.1f}%"
+
     def __init__(self, test_case_map: dict, adapter: RepoAdapter):
         self.test_case_map = _normalize_map_functions(test_case_map)
         self.adapter = adapter
+        #: 公共函数覆盖广度缓存：{（文件, 限定函数名): 覆盖它的用例数}，首次使用时构建
+        self._function_breadth: dict[tuple[str, str], int] | None = None
+
+    def _build_function_breadth(self) -> dict[tuple[str, str], int]:
+        """统计 Map 中每个 (文件, 限定函数名) 被多少个用例覆盖（带缓存）。"""
+        if self._function_breadth is None:
+            breadth: dict[tuple[str, str], int] = defaultdict(int)
+            for data in self.test_case_map.values():
+                for covered_file, covered_functions in (data.get("functions") or {}).items():
+                    for func_name in covered_functions:
+                        breadth[(covered_file, func_name)] += 1
+            self._function_breadth = dict(breadth)
+        return self._function_breadth
+
+    def _report_public_functions(
+        self, changed_functions: dict, normalized_changed: dict[str, set[int]] | None = None
+    ) -> list[tuple[str, str, int]]:
+        """标注被 ≥ 80% 用例覆盖的变更函数 / 变更行（公共启动路径）。
+
+        返回命中的 [(文件, 定位, 覆盖用例数)]，按覆盖用例数降序；未命中返回空列表。
+        定位：函数级分支为限定函数名，逐行分支为 "line:N"。
+        仅打印诊断信息，不改变选测结果。
+
+        三级判断（任一命中即提示「预期推荐接近全量」）：
+        1. 逐函数：单个函数被 ≥ 80% 的用例覆盖（如引擎启动必经路径）；
+        2. 并集：多个变更函数各自未达阈值，但覆盖它们的用例去重并集 ≥ 80%
+           （如 V1/V2 worker 的 __init__ 各覆盖约一半，合起来接近全量）；
+        3. 逐行：某条变更行本身被 ≥ 80% 的用例覆盖（模块级 / 类体赋值等
+           归不到函数的代码，只走行级匹配）。
+        """
+        if not self.test_case_map:
+            return []
+        total_tests = len(self.test_case_map)
+        breadth = self._build_function_breadth()
+        hits = []
+        union: set[str] = set()
+        for changed_file, func_to_lines in changed_functions.items():
+            for func_name in func_to_lines:
+                key = (changed_file, func_name)
+                if key not in breadth:
+                    continue
+                union.update(self._tests_covering(key))
+                count = breadth[key]
+                if self._is_public(count, total_tests):
+                    hits.append((changed_file, func_name, count))
+        if hits:
+            hits.sort(key=lambda x: (-x[2], x[0], x[1]))
+            print(
+                f"  [Public function] {len(hits)} changed function(s) are covered by "
+                f">= {self.PUBLIC_FUNCTION_RATIO:.0%} of tests ({total_tests} total):"
+                " recommendation is expected to approach the full suite"
+            )
+            for changed_file, func_name, count in hits:
+                print(
+                    f"      {count}/{total_tests} ({self._format_ratio(count, total_tests)})"
+                    f"  {changed_file} :: {func_name}"
+                )
+            return hits
+        # 逐函数未达阈值，但去重并集达到：同样会推荐接近全量
+        if self._is_public(len(union), total_tests):
+            print(
+                f"  [Public function] no single changed function reaches {self.PUBLIC_FUNCTION_RATIO:.0%},"
+                f" but together they are covered by {len(union)}/{total_tests}"
+                f" ({self._format_ratio(len(union), total_tests)}) of tests:"
+                " recommendation is expected to approach the full suite"
+            )
+            union_hits = [
+                (changed_file, func_name, breadth[(changed_file, func_name)])
+                for changed_file, func_to_lines in changed_functions.items()
+                for func_name in func_to_lines
+                if (changed_file, func_name) in breadth
+            ]
+            union_hits.sort(key=lambda x: (-x[2], x[0], x[1]))
+            for changed_file, func_name, count in union_hits:
+                print(
+                    f"      {count}/{total_tests} ({self._format_ratio(count, total_tests)})"
+                    f"  {changed_file} :: {func_name}"
+                )
+            return union_hits
+        # 逐行：归不到函数的变更行（模块级 / 类体）被绝大多数用例覆盖
+        if normalized_changed:
+            line_hits = []
+            for changed_file, changed_lines in normalized_changed.items():
+                for line in sorted(changed_lines):
+                    count = len(self._tests_covering_line(changed_file, line))
+                    if self._is_public(count, total_tests):
+                        line_hits.append((changed_file, f"line:{line}", count))
+            if line_hits:
+                print(
+                    f"  [Public line] {len(line_hits)} changed line(s) are covered by "
+                    f">= {self.PUBLIC_FUNCTION_RATIO:.0%} of tests ({total_tests} total):"
+                    " recommendation is expected to approach the full suite"
+                )
+                for changed_file, label, count in line_hits:
+                    print(
+                        f"      {count}/{total_tests} ({self._format_ratio(count, total_tests)})"
+                        f"  {changed_file}:{label[len('line:'):]}"
+                    )
+                return line_hits
+        return []
+
+    def _tests_covering(self, key: tuple[str, str]) -> set[str]:
+        """返回 Map 中覆盖指定 (文件, 限定函数名) 的用例名集合。"""
+        covered = set()
+        for test_case, data in self.test_case_map.items():
+            if key[1] in (data.get("functions") or {}).get(key[0], set()):
+                covered.add(test_case)
+        return covered
+
+    def _tests_covering_line(self, changed_file: str, line: int) -> set[str]:
+        """返回 Map 中覆盖指定 (文件, 行号) 的用例名集合。"""
+        covered = set()
+        for test_case, data in self.test_case_map.items():
+            if line in (data.get("files") or {}).get(changed_file, set()):
+                covered.add(test_case)
+        return covered
 
     def select_tests(
         self,
@@ -118,6 +253,10 @@ class TestSelector:
 
                 if func_to_lines:
                     changed_functions[changed_file] = func_to_lines
+
+        # 公共启动路径标注：改动被绝大多数用例覆盖的函数 / 行时推荐必然接近全量，
+        # 提前显式说明，避免被误读为选测异常（仅打印，不影响下方路由与选中结果）
+        self._report_public_functions(changed_functions, normalized_changed)
 
         # Map 中每个文件"可被匹配到"的函数名集合：函数级匹配只会命中这些名字。
         # 仅凭源码把行归到函数还不够——若该函数名在 Map 中完全不存在（构建后改名、

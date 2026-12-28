@@ -6,14 +6,14 @@
   PRODUCT_PREFIX 或 '{repo_name}/' 前缀
 - diff 文件读取编码：utf-8-sig（兼容带 BOM）
 - diff 前缀过滤：adapter.product_code_prefix
-- 行级解析 / 变更场景排除：diff_parser 公共模块
+- 行级解析 / 变更场景排除：diff_exclusions.diff_parser（含 log_filter 纯日志过滤）
 """
 
 import hashlib
 import json
 from pathlib import Path
 
-from . import diff_parser
+from .diff_exclusions import diff_parser
 from .repos.base import RepoAdapter
 
 
@@ -94,6 +94,12 @@ class CodeChangeDetector:
 
         Rules:
         - Deleted lines: record the deleted base line itself, nothing more.
+        - Pure logging changes are excluded per change group (log_filter, needs
+          base content): pure insertions forming standalone logger.*/print calls
+          (without side-effecting arguments) or logging/loguru absolute imports,
+          and deletion/replacement groups wholly within standalone base log
+          statement spans whose additions are pure logging or comments/empty,
+          do not contribute anchors.
         - Pure comment/docstring changes are excluded (needs base content):
           a deletion group where every deleted line is a comment/docstring line
           and the additions are comments or doc prose; an insertion inside a

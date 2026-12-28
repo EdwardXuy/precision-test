@@ -1,23 +1,26 @@
-"""diff 解析与变更场景排除（独立模块）。
+﻿"""PR diff 行级解析与变更场景排除。
 
-将统一 diff 文本解析为受影响的 base（变更前）行号集合，并排除不构成
-代码变更的场景：
+将统一 diff 文本解析为受影响的 base（变更前）行号集合，并按变更组排除
+不构成实质代码变更的场景：
 - 纯注释/docstring 变更
 - 纯类型注解变更（插入/替换/删除三个方向，可证明惰性时豁免）
 - 首次新增的变量绑定（纯插入块全部为绑定全新名字的带值赋值，RHS 惰性，
   无尾逗号行——尾逗号行是调用/签名参数而非语句）
 - 函数/类定义之间的空行插入
 - 新增函数/类整体
+- 纯日志打印变更（独立日志语句或 logging/loguru 绝对导入的纯插入，以及
+  删除侧与新增侧均为纯日志的变更组，具体判定规则见 log_filter.py）
 
-实现要点：
-- 纯插入分支带 base_no<1 兜底（新文件不分类）
-- '+++ /dev/null' 新文件跳过行级解析
-- pending 候选对元组为 8 元素（含 add_texts，供注解豁免增强使用）
+新文件（'--- /dev/null'、base 起始行号为 0）无 base 版本，跳过行级分类，
+仅保留文件级变更处理。
 """
 
 import ast
-import re
 import textwrap
+
+import re
+
+from . import log_filter
 
 _HUNK_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _DEF_RE = re.compile(r"(async\s+def|def|class)\s")
@@ -229,7 +232,7 @@ def _between_definitions(a: int, b: int, end_lines: set, start_lines: set, blank
 
 
 # ======================================================================
-# 纯类型注解变更豁免（vllm 完整实现，并入公共 diff_parser）
+# 纯类型注解变更豁免判定（仅当注解语句在运行期可证明惰性、无副作用时豁免）
 # ======================================================================
 
 # Base classes whose machinery reads class __annotations__ at runtime
@@ -704,6 +707,15 @@ def _classify_candidate_pairs(
     are never evaluated; class-level ones need a plain class (no decorators,
     no TypedDict/Protocol/Enum/BaseModel/NamedTuple base) and side-effect-free
     annotation expressions unless the file has future annotations.
+    Pure logging changes are dropped per change group: insertions verified at
+    their exact base insertion point to form standalone logger.*/print call
+    statements (or absolute logging imports, without side-effecting arguments)
+    in the rebuilt source never contribute their above-line anchor, and
+    deletion/replacement groups whose deleted lines all fall inside standalone
+    base log statement spans (excluding lines shared with other statements or
+    compound headers) and whose additions are also pure log statements (or
+    comment-only/empty) contribute no deleted line anchors.
+    Non-log groups keep their original classification unchanged.
     First-time bindings are dropped when a pure insertion (no meaningful
     line ends in a comma - those are call/signature arguments) consists
     solely of assignments binding simple names or self-attributes that occur
@@ -720,12 +732,14 @@ def _classify_candidate_pairs(
     docstr_lines = set()
     comment_lines = set()
     ann_ctx = None
+    log_base_lines = set()
     if base_text is not None:
         try:
             info = _collect_defs(base_text)
             docstr_lines = _get_docstring_lines(base_text)
             comment_lines = {i for i, t in enumerate(base_text.splitlines(), 1) if t.strip().startswith("#")}
             ann_ctx = _collect_class_info(base_text)
+            log_base_lines = log_filter.collect_log_line_numbers(base_text)
         except (SyntaxError, ValueError):
             info = None
     if base_text is None:
@@ -743,6 +757,9 @@ def _classify_candidate_pairs(
             print(f"  Skipped {path}:{[n for n, _ in del_lines]} (pure type annotation change, not counted)")
             continue
         code_dels = [n for n, _ in del_lines if n not in noise_lines]
+        if log_filter.is_log_deletion_group(code_dels, add_texts, log_base_lines):
+            print(f"  Skipped {path}:{code_dels} (pure logging change, not counted)")
+            continue
         if code_dels:
             affected.update(code_dels)
             dropped = [n for n, _ in del_lines if n in noise_lines]
@@ -758,6 +775,9 @@ def _classify_candidate_pairs(
             affected.update(n for n, _ in del_lines)
 
     for a, b, kind, add_indent, introduces_def, adds_all_comment, hunk_base_end, add_texts in pairs:
+        if kind == "insert" and log_filter.is_log_insert_at_base(add_texts, a, base_text):
+            print(f"  Skipped {path}:{a}-{b} (pure logging lines insertion, not counted)")
+            continue
         if info is None:
             if a >= 1:
                 affected.add(a)
