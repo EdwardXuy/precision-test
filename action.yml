@@ -80,6 +80,10 @@ outputs:
     description: 'true when the caller must fall back to a full run (csrc INFRA changes or empty recommendation)'
   infra-files:
     description: 'Comma-separated csrc files that yielded no tests, each suffixed with :unmapped or :no-tests'
+  uncovered-files:
+    description: 'Comma-separated changed product paths (product-code prefix stripped) that produced no recommendation at all, even after the file-level fallback; a non-empty value means the caller should force a full run for those paths'
+  file-level-fallback-files:
+    description: 'Comma-separated changed product paths that were recommended through the file-level fallback (no line/function-level match, e.g. a change inside a @triton.jit kernel body)'
 
 runs:
   using: 'node20'

@@ -354,6 +354,10 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
     #   一个 PR 可能同时含两类变更，两路都要跑。
     selected: list[tuple[str, dict, int]] = []
     expand_reason = ""
+    #: Changed product paths recommended via the file-level fallback / with no
+    #: recommendation at all (exposed as action outputs, see Output results).
+    file_level_fallback_paths: list[str] = []
+    uncovered_paths: list[str] = []
 
     # ===== Action 2: Detect Python product code changes -> Precision matching =====
     #   按变更目录分流：
@@ -404,6 +408,9 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
                 enable_skip_imports=args.skip_imports,
                 enable_dedup=args.dedup,
                 base_content_getter=base_content_getter,
+                # Per-path file-level fallback: a changed file whose body coverage is
+                # not recorded (e.g. a @triton.jit kernel) would otherwise be dropped.
+                enable_file_fallback=True,
             )
 
         # Process renamed/deleted files: file-level matching with the base path
@@ -442,6 +449,18 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         test_selector.print_selection(
             selected, changed_files_with_lines, min_affected_lines=args.min_affected, expand_reason=expand_reason
         )
+
+        # Per changed product path: report the paths completed by the file-level
+        # fallback and the paths with no recommendation at all, so a mixed PR
+        # (e.g. a Triton kernel plus a Python wrapper) cannot silently under-test.
+        file_level_fallback_paths = test_selector.file_level_fallback_paths
+        uncovered_paths = test_selector.uncovered_paths
+        if file_level_fallback_paths or uncovered_paths:
+            print("\n=== Per-Path Recommendation Coverage ===")
+            for path in file_level_fallback_paths:
+                print(f"  [file-level fallback] {path}: no line/function match, file-level tests recommended")
+            for path in uncovered_paths:
+                print(f"  [uncovered] {path}: no test recommended for this changed path")
     else:
         print("\n=== No product source code changes found ===")
 
@@ -510,6 +529,12 @@ def main(argv=None, default_repo: str = "vllm_ascend") -> None:
         "test-count": str(len(test_names)),
         "full-run-required": "true" if full_run_required else "false",
         "infra-files": ",".join(infra_files),
+        # Changed product paths (product-code prefix stripped) with no recommendation
+        # at all, even after the file-level fallback: the caller should force a full
+        # run for them. Empty when every changed path produced a recommendation.
+        "uncovered-files": ",".join(uncovered_paths),
+        # Changed product paths recommended through the file-level fallback.
+        "file-level-fallback-files": ",".join(file_level_fallback_paths),
     })
 
     # Write new test files to a separate file when requested (append-table workflow)
